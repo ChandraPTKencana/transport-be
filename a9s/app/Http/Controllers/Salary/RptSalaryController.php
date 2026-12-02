@@ -1344,6 +1344,10 @@ class RptSalaryController extends Controller
             }
         }
 
+        if($gd_s=='' || $v->kernet_id && $gd_k==''){
+          continue;
+        }
+
         $btn = array_map(function($x){
           return $x['destination_location_id'];
         },$bonus_trip_new[$gd_s]);
