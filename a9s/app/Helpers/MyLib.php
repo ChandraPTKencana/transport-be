@@ -2,6 +2,12 @@
 //app/Helpers/Envato/User.php
 namespace App\Helpers;
 
+use BackedEnum;
+use Carbon\CarbonInterface;
+use Illuminate\Database\Query\Expression;
+use Illuminate\Support\Collection;
+use JsonSerializable;
+
 use Illuminate\Support\Facades\DB;
 use File;
 use Illuminate\Support\Facades\Request;
@@ -76,19 +82,68 @@ class MyLib
     })->toArray();
   }
 
-  public static function logNew($new)
+  protected static function normalizeGeometry($value)
   {
-    $note = "";
-    $n = is_array($new) ? $new : $new->toArray();
-
-    foreach ($n as $k => $v) {
-      if ($note == "") {
-        $note .= "Data yang baru: \n";
+      if ($value === null) {
+          return null;
       }
-      $note .= "[" . $k . "] " . $v . "\n";
-    }
-    return $note;
+
+      // Jika sudah string WKT
+      if (is_string($value) && stripos($value, 'POLYGON') === 0) {
+          return self::normalizeWkt($value);
+      }
+
+      // Jika array (GeoJSON style)
+      if (is_array($value)) {
+          // Format baru yang Anda set: ['type' => 'POLYGON', 'coordinates' => 'POLYGON(...)']
+          if (isset($value['coordinates']) && is_string($value['coordinates'])) {
+              return self::normalizeWkt($value['coordinates']);
+          }
+
+          // Format GeoJSON asli
+          if (isset($value['type']) && isset($value['coordinates']) && is_array($value['coordinates'])) {
+              return self::geoJsonToNormalizedWkt($value);
+          }
+      }
+
+      // Fallback
+      return self::valueToString($value);
   }
+
+  protected static function normalizeWkt(string $wkt): string
+  {
+      // Hilangkan spasi berlebih, ubah ke uppercase type, round koordinat jika perlu
+      $wkt = preg_replace('/\s+/', ' ', trim($wkt));
+      $wkt = preg_replace('/POLYGON\s*\(/i', 'POLYGON(', $wkt);
+
+      // Opsional: round koordinat ke 7 digit desimal (akurasi ~1cm)
+      $wkt = preg_replace_callback(
+          '/(-?\d+\.\d+)/',
+          function ($m) {
+              return number_format((float)$m[1], 7, '.', '');
+          },
+          $wkt
+      );
+
+      return $wkt;
+  }
+
+  protected static function geoJsonToNormalizedWkt(array $geojson): string
+  {
+      $type = strtoupper($geojson['type'] ?? 'POLYGON');
+      $coords = $geojson['coordinates'][0] ?? []; // ring luar
+
+      $points = [];
+      foreach ($coords as $point) {
+          // GeoJSON: [lng, lat]
+          $lng = number_format((float)$point[0], 7, '.', '');
+          $lat = number_format((float)$point[1], 7, '.', '');
+          $points[] = "{$lng} {$lat}";
+      }
+
+      return "{$type}((" . implode(', ', $points) . "))";
+  }
+
   private static function valueToString(mixed $value): string
   {
       if ($value === null) {
@@ -99,8 +154,18 @@ class MyLib
           return $value ? 'true' : 'false';
       }
 
-      if (is_int($value) || is_float($value) || is_string($value)) {
+      if (is_int($value) || is_float($value)) {
           return (string) $value;
+      }
+
+      // String yang ternyata JSON → decode dulu biar konsisten
+      if (is_string($value)) {
+          $decoded = json_decode($value, true);
+          if (json_last_error() === JSON_ERROR_NONE && (is_array($decoded) || is_object($decoded))) {
+              $value = $decoded;
+          } else {
+              return $value; // string biasa
+          }
       }
 
       if ($value instanceof CarbonInterface) {
@@ -112,48 +177,121 @@ class MyLib
       }
 
       if ($value instanceof Expression) {
-          // DB::raw()
           return '[SQL Expression]';
       }
 
-      // if ($value instanceof Geometry) {
-      //     // Point, Polygon, LineString, MultiPolygon, dll.
-      //     return method_exists($value, 'toWkt')
-      //         ? $value->toWkt()
-      //         : json_encode($value, JSON_UNESCAPED_UNICODE);
-      // }
-
       if ($value instanceof Collection) {
-          return json_encode(
-              $value->toArray(),
-              JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
-          );
+          $value = $value->toArray();
       }
 
       if ($value instanceof JsonSerializable) {
-          return json_encode(
-              $value,
-              JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
-          );
+          $value = $value->jsonSerialize();
       }
 
-      if (is_array($value)) {
-          return json_encode(
-              $value,
-              JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
-          );
+      // Array / object → normalize (urutkan key)
+      if (is_array($value) || is_object($value)) {
+          return self::normalizeJson($value);
       }
 
       if (method_exists($value, '__toString')) {
           return (string) $value;
       }
 
-      return json_encode(
-          $value,
-          JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
-      ) ?: gettype($value);
+      return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: gettype($value);
   }
-  public static function compareChange($old,$new){
+
+  private static function normalizeJson($data): string
+  {
+      $data = json_decode(json_encode($data), true); // pastikan pure array
+      $data = self::sortKeysRecursive($data);
+      return json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  }
+
+  private static function sortKeysRecursive($data)
+  {
+      if (!is_array($data)) {
+          return $data;
+      }
+
+      // associative → sort by key
+      if (array_keys($data) !== range(0, count($data) - 1)) {
+          ksort($data);
+      }
+
+      foreach ($data as $k => $v) {
+          $data[$k] = self::sortKeysRecursive($v);
+      }
+
+      return $data;
+  }
+
+  protected static function toAttributeArray($value): array
+  {
+    if (is_array($value)) {
+        return $value;
+    }
+
+    if ($value instanceof \Illuminate\Database\Eloquent\Model) {
+        return $value->getAttributes();
+    }
+
+    if ($value instanceof \Illuminate\Support\Collection) {
+        // If it's a collection of models, take the first one
+        // or decide what makes sense for your use case
+        $first = $value->first();
+        return $first instanceof \Illuminate\Database\Eloquent\Model
+            ? $first->getAttributes()
+            : $value->toArray();
+    }
+
+    // Fallback
+    return (array) $value;
+  }
+
+  public static function logNew($new)
+  {
+    // $note = "";
+    // $n = is_array($new) ? $new : $new->toArray();
+
+    // foreach ($n as $k => $v) {
+    //   if ($note == "") {
+    //     $note .= "Data yang baru: \n";
+    //   }
+    //   $note .= "[" . $k . "] " . $v . "\n";
+    // }
+    // return $note;
+    $note = '';
+    if (is_array($new)) {
+        $n = $new;
+        $logData = [];
+    } else {
+        $n = $new->getAttributes();
+        $logData = $new->logData ?? [];
+    }
+
+    // Override attribute dengan logData
+    foreach ($logData as $key => $value) {
+        $n[$key] = $value;
+    }
+
+    foreach ($n as $k => $v) {
+
+        if ($note === '') {
+            $note = "Data yang baru:\n";
+        }
+
+        $note .= sprintf(
+            "[%s] %s\n",
+            $k,
+            self::valueToString($v)
+        );
+    }
+
+    return $note;
+  }
+
+  public static function compareChange($old, $new)
+  {
     // $note = "";
     // $o = is_array($old) ? $old : $old->toArray();
     // $n = is_array($new) ? $new : $new->toArray();
@@ -167,23 +305,24 @@ class MyLib
     //   }
     // }
     // return $note;
-    $note = '';
+     $note = '';
 
-    $o = is_array($old)
-        ? $old
-        : $old->getAttributes();
+// Normalize to array of attributes
+$o = self::toAttributeArray($old);
+$n = self::toAttributeArray($new);
 
-    $n = is_array($new)
-        ? $new
-        : $new->getAttributes();
-
-      foreach (($old->logData ?? []) as $k => $v) {
+// Merge logData if present (works when $old/$new are models)
+if (is_object($old) && !($old instanceof \Illuminate\Support\Collection)) {
+    foreach (($old->logData ?? []) as $k => $v) {
         $o[$k] = $v;
-      }
+    }
+}
 
-      foreach (($new->logData ?? []) as $k => $v) {
+if (is_object($new) && !($new instanceof \Illuminate\Support\Collection)) {
+    foreach (($new->logData ?? []) as $k => $v) {
         $n[$k] = $v;
-      }
+    }
+}
 
     foreach ($o as $k => $v) {
 
@@ -217,6 +356,148 @@ class MyLib
 
     return $note;
   }
+
+  // public static function logNew($new)
+  // {
+  //   $note = "";
+  //   $n = is_array($new) ? $new : $new->toArray();
+
+  //   foreach ($n as $k => $v) {
+  //     if ($note == "") {
+  //       $note .= "Data yang baru: \n";
+  //     }
+  //     $note .= "[" . $k . "] " . $v . "\n";
+  //   }
+  //   return $note;
+  // }
+  // private static function valueToString(mixed $value): string
+  // {
+  //     if ($value === null) {
+  //         return 'NULL';
+  //     }
+
+  //     if (is_bool($value)) {
+  //         return $value ? 'true' : 'false';
+  //     }
+
+  //     if (is_int($value) || is_float($value) || is_string($value)) {
+  //         return (string) $value;
+  //     }
+
+  //     if ($value instanceof CarbonInterface) {
+  //         return $value->toDateTimeString();
+  //     }
+
+  //     if ($value instanceof BackedEnum) {
+  //         return (string) $value->value;
+  //     }
+
+  //     if ($value instanceof Expression) {
+  //         // DB::raw()
+  //         return '[SQL Expression]';
+  //     }
+
+  //     // if ($value instanceof Geometry) {
+  //     //     // Point, Polygon, LineString, MultiPolygon, dll.
+  //     //     return method_exists($value, 'toWkt')
+  //     //         ? $value->toWkt()
+  //     //         : json_encode($value, JSON_UNESCAPED_UNICODE);
+  //     // }
+
+  //     if ($value instanceof Collection) {
+  //         return json_encode(
+  //             $value->toArray(),
+  //             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+  //         );
+  //     }
+
+  //     if ($value instanceof JsonSerializable) {
+  //         return json_encode(
+  //             $value,
+  //             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+  //         );
+  //     }
+
+  //     if (is_array($value)) {
+  //         return json_encode(
+  //             $value,
+  //             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+  //         );
+  //     }
+
+  //     if (method_exists($value, '__toString')) {
+  //         return (string) $value;
+  //     }
+
+  //     return json_encode(
+  //         $value,
+  //         JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+  //     ) ?: gettype($value);
+  // }
+  // public static function compareChange($old,$new){
+  //   // $note = "";
+  //   // $o = is_array($old) ? $old : $old->toArray();
+  //   // $n = is_array($new) ? $new : $new->toArray();
+
+  //   // foreach ($o as $k => $v) {
+  //   //   if (isset($n[$k]) && $n[$k] != $v) {
+  //   //     if ($note == "") {
+  //   //       $note .= "Data yang berubah: \n";
+  //   //     }
+  //   //     $note .= "[" . $k . "] " . $v . " => " . $n[$k] . "\n";
+  //   //   }
+  //   // }
+  //   // return $note;
+  //   $note = '';
+
+  //   $o = is_array($old)
+  //       ? $old
+  //       : $old->getAttributes();
+
+  //   $n = is_array($new)
+  //       ? $new
+  //       : $new->getAttributes();
+
+  //     foreach (($old->logData ?? []) as $k => $v) {
+  //       $o[$k] = $v;
+  //     }
+
+  //     foreach (($new->logData ?? []) as $k => $v) {
+  //       $n[$k] = $v;
+  //     }
+
+  //   foreach ($o as $k => $v) {
+
+  //       if (!array_key_exists($k, $n)) {
+  //           continue;
+  //       }
+
+  //       if ($k === 'geofence_area') {
+  //           $oldValue = self::normalizeGeometry($v);
+  //           $newValue = self::normalizeGeometry($n[$k]);
+  //       } else {
+  //           $oldValue = self::valueToString($v);
+  //           $newValue = self::valueToString($n[$k]);
+  //       }
+        
+  //       if ($oldValue === $newValue) {
+  //           continue;
+  //       }
+
+  //       if ($note === '') {
+  //           $note = "Data yang berubah:\n";
+  //       }
+
+  //       $note .= sprintf(
+  //           "[%s] %s => %s\n",
+  //           $k,
+  //           $oldValue,
+  //           $newValue
+  //       );
+  //   }
+
+  //   return $note;
+  // }
 
   public static function http_request($url)
   {
